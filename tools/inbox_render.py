@@ -6,7 +6,10 @@ Layout when it runs (working dir = the PRIVATE inbox repo checkout):
                                          Lite, named by the local byte offset they
                                          start at (a retried upload overwrites the
                                          same file — events can never double-count)
-  sources/<install_id>/compacted.jsonl   chunks already collected into one file
+  sources/<install_id>/compacted.jsonl   chunks already collected; once a part
+  sources/<install_id>/compacted-NNN.jsonl reaches COMPACT_PART_BYTES the next
+                                         part starts (GitHub refuses files over
+                                         100 MB). Parts are read in order.
   sources/<install_id>/state.json        the sender's (pseudonymized) characters map
   last_count.json                        growth guard memory
   site/                                  checkout of the PUBLIC hero-companion repo
@@ -17,7 +20,8 @@ Modes:
               published=true/false to GITHUB_OUTPUT.
   --collect   the mailbox rule (Joel's): uploads get collected and REMOVED, never
               accumulated. Per source, every chunk EXCEPT the newest is appended to
-              compacted.jsonl and deleted. The newest chunk stays because it is the
+              the newest compacted part (rolling to a new part past
+              COMPACT_PART_BYTES) and deleted. The newest chunk stays because it is the
               only file its client could still be overwriting (a client re-PUTs only
               its current offset; once a newer chunk exists, the older name is final).
 
@@ -42,6 +46,11 @@ sys.path.insert(0, os.path.join(SITE, "server"))
 sys.path.insert(0, os.path.join(SITE, "tools"))
 
 _CHUNK_RX = re.compile(r"^c(\d+)\.jsonl$")
+_COMPACT_RX = re.compile(r"^compacted(?:-(\d+))?\.jsonl$")
+# GitHub rejects any file over 100 MB (2026-12-21: one source's single compacted
+# file reached 111 MB and every collect push was refused). Half the limit leaves
+# room for one oversized chunk landing on top of a nearly full part.
+COMPACT_PART_BYTES = 50 * 1024 * 1024
 
 
 def _chunks(d):
@@ -52,6 +61,21 @@ def _chunks(d):
         if m:
             out.append((int(m.group(1)), name))
     return sorted(out)
+
+
+def _compacted_parts(d):
+    """Compacted store files in read order: compacted.jsonl, then compacted-001..."""
+    out = []
+    for name in os.listdir(d):
+        m = _COMPACT_RX.match(name)
+        if m:
+            out.append((int(m.group(1) or 0), name))
+    return [os.path.join(d, n) for _i, n in sorted(out)]
+
+
+def _next_part_path(d, parts):
+    last = int(_COMPACT_RX.match(os.path.basename(parts[-1])).group(1) or 0) if parts else -1
+    return os.path.join(d, "compacted.jsonl" if last < 0 else f"compacted-{last + 1:03d}.jsonl")
 
 
 def _read_lines(path):
@@ -123,8 +147,9 @@ def _set_output(published):
 
 
 def collect():
-    """Mailbox cleanup: fold every chunk but the newest into compacted.jsonl and
-    delete it. Keeps each source at one compacted file + at most one live chunk.
+    """Mailbox cleanup: fold every chunk but the newest into the compacted store
+    and delete it. Keeps each source at its compacted parts + at most one live
+    chunk. A part never grows past COMPACT_PART_BYTES (GitHub's file limit).
     NEVER-RED RULE (field report 2026-07-10): one bad source must not fail the
     pipeline — it is skipped with a warning and the rest still collect."""
     folded = 0
@@ -133,12 +158,26 @@ def collect():
             ch = _chunks(d)
             if len(ch) < 2:
                 continue
-            with open(os.path.join(d, "compacted.jsonl"), "a", encoding="utf-8") as out:
+            parts = _compacted_parts(d)
+            target = parts[-1] if parts else _next_part_path(d, parts)
+            size = os.path.getsize(target) if os.path.isfile(target) else 0
+            out = open(target, "a", encoding="utf-8", newline="\n")
+            try:
                 for _off, name in ch[:-1]:
                     for ln in _read_lines(os.path.join(d, name)):
+                        rec = (ln + "\n").encode("utf-8")
+                        if size and size + len(rec) > COMPACT_PART_BYTES:
+                            out.close()
+                            parts = _compacted_parts(d)
+                            target = _next_part_path(d, parts)
+                            out = open(target, "a", encoding="utf-8", newline="\n")
+                            size = 0
                         out.write(ln + "\n")
+                        size += len(rec)
                     os.remove(os.path.join(d, name))
                     folded += 1
+            finally:
+                out.close()
         except Exception as e:  # noqa: BLE001
             print(f"::warning::collect skipped {os.path.basename(d)}: {e}")
     print(f"collected {folded} chunk file(s) into compacted stores")
@@ -204,7 +243,9 @@ def render():
             iid = os.path.basename(d)
             off = _infer_offset_min(d, cached_off.get(iid))
             offsets[iid] = off if off is not None else 0
-            lines = _read_lines(os.path.join(d, "compacted.jsonl"))
+            lines = []
+            for part in _compacted_parts(d):
+                lines += _read_lines(part)
             for _off, name in _chunks(d):
                 lines += _read_lines(os.path.join(d, name))
             total += len(lines)
